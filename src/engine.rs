@@ -28,6 +28,7 @@
 //! 另外：AviSynth 不缓存帧，`Loop` / `FreezeFrame` / `++` 都无法实现时间轴级去重，
 //! 所以只能落到「分段独立进程」这一条路。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -498,10 +499,12 @@ fn fps_str(fps: f64) -> String {
 // 「段内帧偏移 × frame_ticks」，加上段起始 ticks 即全局呈现时刻；静态段渲 2 帧、
 // 尾部清屏要落在段末 real_frames，仍按原逻辑推。
 //
-// 跨段只在真会破坏约束时平移：`floor` 记住上一段最后一个 PCS 的 PTS，新段首个
-// 显示集必须满足 `first − lead > floor`（epoch start 的 DTS 要晚于上一 epoch 的
-// 最后呈现），否则整段推到该下限；其余段边界有远大于 lead 的空档，保持 InTC
-// 原值不动。段内 PCS 严格递增，同刻的「显示 + 清屏」推后一帧，消掉 PTS_DUP。
+// 跨段只保证呈现时刻不倒退：`floor` 记住上一段最后一个 PCS 的 PTS，新段首个
+// 显示集的下限取 floor + 一帧。旧实现取 floor + lead + 1，等于在每个段边界
+// 插入 lead+1 ≈ 2.55 帧的「清屏 → 空档 → Epoch Start 重建」；Epoch Start 会
+// 清空对象缓冲，常驻对象（片头 cast 演员名）被一并清掉再重建，真机上表现为
+// 歌词逐句切换时 cast 闪烁。段内 PCS 严格递增，同刻的「显示 + 清屏」推后一帧，
+// 消掉 PTS_DUP。
 
 fn sup_retime(
     data: &[u8],
@@ -605,10 +608,14 @@ fn sup_retime(
     let lead = (wipe.saturating_add(frame_ticks_u + 1)).clamp(1, 89_999);
 
     // ---------- ③ 跨段 / 段内单调化 ----------
-    // epoch start 的 DTS = first − lead 必须 > 上一 epoch 最后呈现时刻 floor。
-    // 只在真的踩线时把整段推到下限（保住段内相对间隔），其余段保持 InTC 原值。
+    // `floor` 是上一段最后一个 PCS 的 PTS。跨段只需保证呈现时刻不倒退、不共用
+    // 同一帧，下限取 floor + 一帧即可。旧实现取 floor + lead + 1，等于在每个段
+    // 边界插入 lead+1 ≈ 2.55 帧的「清屏 → 空档 → Epoch Start 重建」；Epoch
+    // Start 会清空对象缓冲，常驻对象（片头 cast 演员名）被一并清掉再重建，真机
+    // 上表现为歌词逐句切换时 cast 闪烁。这里只平移真的越界的段（保住段内相对
+    // 间隔），其余段边界有远大于一帧的空档，保持 InTC 原值不动。
     if let Some(&first) = pcs_pts.first() {
-        let lower = floor.saturating_add(lead).saturating_add(1);
+        let lower = floor.saturating_add(frame_ticks_u);
         if first < lower {
             let shift = lower - first;
             for p in &mut pcs_pts {
@@ -631,7 +638,8 @@ fn sup_retime(
     // ---------- ④ 写入 ----------
     // 与 src/pgs.rs 相同：DTS 全段 = base，PCS/WDS/ODS 的 PTS = 呈现时刻，
     // PDS/END 的 PTS 也 = base。avs2bdnxml 原产物的 PDS 哨兵 PTS / DTS=0
-    // 在这里被彻底覆盖。
+    // 在这里被彻底覆盖。PTS 跨段/段内均已单调，base = PTS − lead 自然保证
+    // DTS 全局非递减。
     let mut pi = 0usize;
     let mut ds_pts = pcs_pts.first().copied().unwrap_or(0);
     let mut base = ds_pts.saturating_sub(lead).max(1);
@@ -1141,6 +1149,64 @@ fn parse_result_xml_all(path: &Path) -> Vec<ResultEvent> {
     out
 }
 
+/// 只读 PNG 的 IHDR 宽高（前 33 字节），不解压、不校验像素。
+/// avs2bdnxml 产出的是索引色 PNG，pngutil::read_rgba_png 不支持 ctype=3。
+fn png_wh(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut b = [0u8; 33];
+    f.read_exact(&mut b).ok()?;
+    if &b[..8] != b"\x89PNG\r\n\x1a\n" || &b[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+    let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
+}
+
+/// 把某段产出的 PNG 放进输出目录，返回写进 BDN XML 的
+/// `(文件名, Width, Height, X, Y)`。
+///
+/// 两处保证 XML 与磁盘文件自洽（重复转换同一输出目录时曾出过
+/// 「实际尺寸 655x107 与 BDN 声明的 654x104 不符」，原生 PGS 编码直接失败）：
+/// 1. **无条件覆盖**：旧实现只在目标不存在时复制，输出目录复用时 PNG 沿用
+///    上一次渲染，而 make_bdn_xml 每次用本次子 XML 的宽高重写，两次分段渲染
+///    的 autocrop 裁剪差 1~3 像素就会错位。
+/// 2. **声明以实际 IHDR 为准**，而不是子 XML 的 bbox，防御 avs2bdnxml 自身
+///    的裁剪边界误差。
+///
+/// 另外给撞名的文件加后缀，保证「一个 XML 记录 ↔ 一个独占的 PNG 文件」。
+fn place_rendered_png(
+    src: &Path,
+    outdir: &Path,
+    rs: u32,
+    k: usize,
+    fallback_wh: (u32, u32),
+    xy: (i32, i32),
+    used: &mut HashSet<String>,
+) -> Option<(String, u32, u32, i32, i32)> {
+    if !src.is_file() {
+        return None;
+    }
+    let mut name = format!("{:08}_{}.png", rs, k);
+    if used.contains(&name) {
+        let mut n = 1usize;
+        loop {
+            let alt = format!("{:08}_{}_{}.png", rs, k, n);
+            if !used.contains(&alt) {
+                name = alt;
+                break;
+            }
+            n += 1;
+        }
+    }
+    let dst = outdir.join(&name);
+    fs::copy(src, &dst).ok()?;
+    used.insert(name.clone());
+    let (w, h) = png_wh(&dst).unwrap_or(fallback_wh);
+    Some((name, w, h, xy.0, xy.1))
+}
+
 // ---------------------------------------------------------------------------
 // 单段调用（带超时 + 杀进程树）
 // ---------------------------------------------------------------------------
@@ -1431,8 +1497,10 @@ pub fn convert(opts: &Value, emit: Emit, cancel: Arc<AtomicBool>) -> Result<Valu
         let mut sup_parts: Vec<(u32, PathBuf)> = Vec::new();
         let mut failed: Vec<Value> = Vec::new();
         // outs 已按 seg.start 排好序；跨段传递「上一段最后一个 PCS 的 PTS」，
-        // 让 sup_retime 能钳掉拼接处的 PTS 倒退。
+        // 让 sup_retime 钳掉拼接处的 PTS 倒退（最多平移一帧，不插入清屏空档）。
         let mut pts_floor = 0u32;
+        // 本次转换已用过的 PNG 文件名，保证每条 XML 记录对应独占的磁盘文件
+        let mut used_names: HashSet<String> = HashSet::new();
 
         for d in &outs {
             if !d.ok {
@@ -1459,18 +1527,17 @@ pub fn convert(opts: &Value, emit: Emit, cancel: Arc<AtomicBool>) -> Result<Valu
                 };
                 let mut gs: Vec<(String, u32, u32, i32, i32)> = Vec::new();
                 for (k, g) in ev.graphics.iter().enumerate() {
-                    let src = d.wdir.join(&g.png);
-                    if !src.is_file() {
-                        continue;
+                    if let Some(item) = place_rendered_png(
+                        &d.wdir.join(&g.png),
+                        &outdir,
+                        rs,
+                        k,
+                        (g.w, g.h),
+                        (g.x, g.y),
+                        &mut used_names,
+                    ) {
+                        gs.push(item);
                     }
-                    let newname = format!("{:08}_{}.png", rs, k);
-                    let dst = outdir.join(&newname);
-                    if !dst.is_file() {
-                        if fs::copy(&src, &dst).is_err() {
-                            continue;
-                        }
-                    }
-                    gs.push((newname, g.w, g.h, g.x, g.y));
                 }
                 if !gs.is_empty() {
                     rendered.push(OutEv { rs, re, forced: ev.forced.clone(), graphics: gs });
@@ -1861,20 +1928,27 @@ mod tests {
     }
 
     #[test]
-    fn retime_shifts_only_when_epoch_start_would_be_early() {
+    fn retime_shifts_only_one_frame_at_segment_boundary() {
         let ft = 90000.0f64 / 23.976;
         let start = (144.0 * ft).round() as u32;
+        let frame_ticks_u = ft.round().max(1.0) as u32;
         let raw = dynamic_sup(&[0, 198949]);
         // 上一段最后呈现时刻远早于本段：不平移，保持 InTC 原值
         let mut floor = start - 200_000;
         let a = sup_retime(&raw, 23.976, 144, 97, 97, false, &mut floor).unwrap();
         assert_eq!(parse(&a)[0].1, start);
-        // 上一段最后呈现时刻紧贴本段：必须整段推到 floor + lead + 1
+        // 上一段最后呈现时刻紧贴本段：最多平移到 floor + 一帧，
+        // 绝不能像旧实现那样插入 lead+1 ≈ 2.55 帧的清屏空档。
         let mut floor2 = start;
         let b = sup_retime(&raw, 23.976, 144, 97, 97, false, &mut floor2).unwrap();
         let pb: Vec<u32> = parse(&b).iter().filter(|x| x.0 == PCS).map(|x| x.1).collect();
-        assert_eq!(pb[0], start + 9587 + 1);
+        assert_eq!(pb[0], start + frame_ticks_u, "段边界最多平移一帧");
         assert_eq!(pb[1] - pb[0], 198949, "整段平移不改变段内相对间隔");
+        assert_eq!(floor2, pb[1], "floor 是本段最后一个 PCS 的 PTS");
+        // 平移后 DTS 仍等于 PTS − lead，非递减
+        let db: Vec<u32> = parse(&b).iter().filter(|x| x.0 == PCS).map(|x| x.2).collect();
+        assert_eq!(pb[0] - db[0], 9587);
+        assert!(db[1] > db[0]);
     }
 
     #[test]
@@ -1884,5 +1958,56 @@ mod tests {
         let out = sup_retime(&raw, 23.976, 144, 97, 97, false, &mut floor).unwrap();
         let p: Vec<u32> = parse(&out).iter().filter(|x| x.0 == PCS).map(|x| x.1).collect();
         assert_eq!(p[1] - p[0], 3754, "同刻的显示集要推后一帧，PTS 严格递增");
+    }
+
+    /// 只造合法 PNG 头（IHDR），png_wh 不解压像素
+    fn fake_png(path: &Path, w: u32, h: u32) {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.extend_from_slice(&13u32.to_be_bytes());
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&[8, 3, 0, 0, 0]); // 8bit 索引色，与 avs2bdnxml 一致
+        v.extend_from_slice(&[0u8; 4]); // CRC 占位，png_wh 不校验
+        fs::write(path, v).unwrap();
+    }
+
+    #[test]
+    fn png_wh_reads_indexed_png_header() {
+        let tmp = std::env::temp_dir().join(format!("supfast_pngwh_{:016x}", rand_u64()));
+        fs::create_dir_all(&tmp).unwrap();
+        let p = tmp.join("a.png");
+        fake_png(&p, 654, 104);
+        assert_eq!(png_wh(&p), Some((654, 104)));
+        fs::write(tmp.join("bad.png"), vec![b'X'; 33]).unwrap();
+        assert_eq!(png_wh(&tmp.join("bad.png")), None);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rendered_png_overwrites_stale_file_and_declares_real_size() {
+        let tmp = std::env::temp_dir().join(format!("supfast_place_{:016x}", rand_u64()));
+        let out = tmp.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let src = tmp.join("src.png");
+        fake_png(&src, 654, 104);
+        // 模拟「上一次渲染」留在输出目录的 655x107 同名文件
+        let stale = out.join("00002698_0.png");
+        fake_png(&stale, 655, 107);
+        let mut used = HashSet::new();
+        let (name, w, h, x, y) = place_rendered_png(
+            &src, &out, 2698, 0, (654, 104), (624, 919), &mut used,
+        ).unwrap();
+        assert_eq!(name, "00002698_0.png");
+        // 覆盖后磁盘尺寸与 XML 声明一致，不再出现 655x107 / 654x104 错位
+        assert_eq!(png_wh(&stale), Some((654, 104)));
+        assert_eq!((w, h, x, y), (654, 104, 624, 919));
+        // 同一 (rs,k) 再来一次必须换新名字，不能覆盖前一条记录的 PNG
+        let (name2, _, _, _, _) = place_rendered_png(
+            &src, &out, 2698, 0, (654, 104), (624, 919), &mut used,
+        ).unwrap();
+        assert_ne!(name2, name);
+        assert!(used.contains(&name) && used.contains(&name2));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
