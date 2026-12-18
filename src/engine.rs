@@ -1359,12 +1359,29 @@ pub fn convert(opts: &Value, emit: Emit, cancel: Arc<AtomicBool>) -> Result<Valu
     let t0 = Instant::now();
     let result = (|| -> Result<Value, String> {
         // ---------- 准备 ----------
+        // AviSynth / VSFilterMod 按系统 ANSI 代码页解释 .avs 脚本文本。若把 UTF-8 的
+        // 中文路径（如 `S03E01-阴影修正.ass`）直接写进脚本，会被读成乱码，AviSynth 转而
+        // 返回错误提示 clip（752x56 @ 24fps / 240 帧），avs2bdnxml 于是「No events
+        // detected」且不写 seg.xml —— 每一段都被判为渲染失败，整份字幕全军覆没。
+        // 把字幕与插件复制成临时目录里的纯 ASCII 文件名，脚本只写 ASCII 相对路径：
+        // 与代码页、安装目录语言、用户名语言全部解耦，也不改渲染语义（内容逐字节不变）。
+        fs::copy(&ass_path, tmp.join("seg.ass"))
+            .map_err(|e| format!("复制 ASS 到临时目录失败: {}", e))?;
+        let avs_plugin = if !dll.is_empty() && Path::new(&dll).is_file() {
+            fs::copy(&dll, tmp.join("VSFilterMod.dll"))
+                .map_err(|e| format!("复制 VSFilterMod.dll 失败: {}", e))?;
+            "..\\VSFilterMod.dll".to_string()
+        } else {
+            dll.clone()
+        };
+        let avs_ass = "..\\seg.ass";
+
         emit(json!({"t":"stage","name":"plan","total":segs.len()}));
         let mut jobs: Vec<Job> = Vec::with_capacity(segs.len());
         for (i, seg) in segs.iter().enumerate() {
             let wdir = tmp.join(format!("w{:05}", i));
             fs::create_dir_all(&wdir).map_err(|e| format!("建目录失败: {}", e))?;
-            let avs = avs_for_segment(&dll, &ass_path_str, w, h, o.fps, total_frames, seg);
+            let avs = avs_for_segment(&avs_plugin, avs_ass, w, h, o.fps, total_frames, seg);
             fs::write(wdir.join("seg.avs"), avs.as_bytes()).map_err(|e| format!("写 AVS 失败: {}", e))?;
             let contig = i + 1 < segs.len() && segs[i + 1].start == seg.end;
             jobs.push(Job { idx: i, seg: *seg, wdir, contig });
@@ -2009,5 +2026,17 @@ mod tests {
         assert_ne!(name2, name);
         assert!(used.contains(&name) && used.contains(&name2));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn avs_script_uses_ascii_relative_paths() {
+        // 中文路径写进 .avs 会被 AviSynth 按 ANSI 读成乱码，整份字幕所有段都失败。
+        // convert() 现在只传 ASCII 相对路径，这里锁死脚本本身不含任何非 ASCII 字节。
+        let seg = Segment { start: 2092, end: 2101, dynamic: true };
+        let s = avs_for_segment("..\\VSFilterMod.dll", "..\\seg.ass", 1920, 1080, 23.976, 32485, &seg);
+        assert!(s.is_ascii(), "AVS 脚本必须是纯 ASCII");
+        assert!(s.contains("LoadPlugin(\"..\\\\VSFilterMod.dll\")"));
+        assert!(s.contains("MaskSubMod(\"..\\\\seg.ass\", 1920, 1080, 23.976, 32485)"));
+        assert!(s.contains("__src.Trim(2092, 2100)"));
     }
 }
