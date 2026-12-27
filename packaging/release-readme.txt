@@ -1,4 +1,4 @@
-supfast 1.0.5 — 把 ASS / SSA 字幕按画面变化切段，只渲染必要的帧
+supfast 1.0.6 — 把 ASS / SSA 字幕按画面变化切段，只渲染必要的帧
 ========================================================================
 
 绿色免安装。解压到任意目录（路径不要含特殊符号也行，但建议短路径），
@@ -24,6 +24,8 @@ supfast 1.0.5 — 把 ASS / SSA 字幕按画面变化切段，只渲染必要的
   https://developer.microsoft.com/microsoft-edge/webview2/
 · 字幕渲染由 mod\ 目录里的 avs2bdnxml + VSFilterMod 完成，这个目录
   不能删、不能挪。整个目录可以拷到别处，但 exe 必须和 mod\ 同级。
+· AviSynth+ 3.7.6 的 32 位核心已随包放在 mod\AviSynth.dll，不需要另外
+  安装 AviSynth，也不依赖系统里那份 2.5.8。请勿删除。
 
 
 数据存在哪
@@ -40,9 +42,11 @@ supfast 1.0.5 — 把 ASS / SSA 字幕按画面变化切段，只渲染必要的
   supfast.exe         主程序
   WebView2Loader.dll  WebView2 加载器，必须与 exe 同目录
   mod\
-    avs2bdnxml.exe    字幕渲染引擎
+    avs2bdnxml.exe    字幕渲染引擎（32 位）
+    AviSynth.dll      AviSynth+ 3.7.6 的 32 位核心，供新版滤镜加载
     csri\
-      VSFilterMod.dll 字幕滤镜（支持 \move、\t、\fad 等动态特效）
+      VSFilterMod.dll VSFilterMod r5.3.1 vmod 的 32 位版
+                      （支持 \move、\t、\fad、\1img 挂图等特效）
 
 
 输出

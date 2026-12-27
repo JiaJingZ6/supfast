@@ -586,6 +586,69 @@ struct Slot {
     id: u16,
     ver: u8,
     key: Vec<u8>,
+    /// 该 id 当前位图的像素面积（w*h）。解码器对象缓冲按 id 索引，同 id 的
+    /// 新版本替换旧位图，所以缓冲占用是「每个 id 取最后一次定义的面积」之和。
+    area: u64,
+    /// 最近一次被 composition object 引用的事件序号（epoch 内 k），供 LRU 回收。
+    last_k: usize,
+}
+
+/// `slot_for` 的结果：`Reuse` 表示缓冲里已有完全相同的位图、不必发 ODS；
+/// `Define` 表示需要发一份 ODS，末位 bool 为「是否复用了旧 id 并递增
+/// object_version」（此时调用方必须让显示集走 Normal Case）。
+enum SlotUse {
+    Reuse(u16),
+    Define(u16, u8, bool),
+}
+
+/// epoch 内为一个位图 key 取得 (id, ver)。
+///
+/// PGS 解码器的对象缓冲按 object_id 索引：同一 id 再发一份 ODS 会**替换**旧
+/// 位图而不是累加。因此预算吃紧时不必强切 epoch —— `group_epochs` 的切分要求
+/// `gap > lead`，逐帧动画永远凑不出这个空档 —— 只需回收一个本显示集不引用的
+/// id，递增 object_version 后覆盖它，唯一 id 数与面积就恒在
+/// MAX_OBJ_IDS / OBJ_BUDGET 之内（verifier 的 OBJ_COUNT / OBJ_OVERFLOW 口径）。
+///
+/// `busy` 是本显示集已经引用到的 id，禁止回收，否则同集内会引用到错误位图。
+/// 回收优先挑最久未用的 slot；被覆盖的 key 若日后再出现，会重新走 Define 发
+/// 新 ODS，画面仍然正确。
+fn slot_for(
+    slots: &mut Vec<Slot>,
+    key: Vec<u8>,
+    area: u64,
+    k: usize,
+    busy: &[u16],
+) -> SlotUse {
+    if let Some(i) = slots.iter().position(|s| s.key == key) {
+        slots[i].last_k = k;
+        return SlotUse::Reuse(slots[i].id);
+    }
+    let used: u64 = slots.iter().map(|s| s.area).sum();
+    if slots.len() < MAX_OBJ_IDS && used.saturating_add(area) <= OBJ_BUDGET {
+        let id = slots.len() as u16;
+        slots.push(Slot { id, ver: 0, key, area, last_k: k });
+        return SlotUse::Define(id, 0, false);
+    }
+    let Some(i) = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !busy.contains(&s.id))
+        .min_by_key(|(_, s)| s.last_k)
+        .map(|(i, _)| i)
+    else {
+        // 一个显示集最多 2 个 composition object，预算却是 60 个 slot，正常
+        // 不会出现「所有 slot 都被本集引用」；真遇到宁可多占一个 id，也不能
+        // 覆盖本集正在引用的位图。
+        let id = slots.len() as u16;
+        slots.push(Slot { id, ver: 0, key, area, last_k: k });
+        return SlotUse::Define(id, 0, false);
+    };
+    let ver = slots[i].ver.wrapping_add(1);
+    slots[i].key = key;
+    slots[i].area = area;
+    slots[i].ver = ver;
+    slots[i].last_k = k;
+    SlotUse::Define(slots[i].id, ver, true)
 }
 
 fn object_key(plte: &[[u8; 3]], trns: &[u8], rle: &[u8]) -> Vec<u8> {
@@ -1163,10 +1226,32 @@ pub fn encode(
     let mut n_split_chains = 0usize;
     let mut n_split_frames = 0usize;
     let mut n_split_reused = 0usize;
+    let mut n_obj_versions = 0usize;
+    let mut n_tight_epochs = 0usize;
 
     for (gi, group) in groups.iter().enumerate() {
         let win = bbox(group, &bdn, vw, vh);
         let mut slots: Vec<Slot> = Vec::new();
+        // 「预算紧」的 epoch：声明面积之和 / graphic 总数已超预算，而
+        // group_epochs 因 gap > lead 切不开，只能靠 object_version 复用 id。
+        // 这类 epoch 里禁用 Acquisition Point —— ACQ 会清空对象缓冲，而版本
+        // 复用依赖 Normal Case 保留此前定义的 id，两者混用会让仍在引用的 id
+        // 全部失效。正常素材（tight=false）的输出逐字节不变。
+        let g_area: u64 = group
+            .iter()
+            .map(|&i| {
+                bdn.events[i]
+                    .gs
+                    .iter()
+                    .map(|g| g.w as u64 * g.h as u64)
+                    .sum::<u64>()
+            })
+            .sum();
+        let g_ids: usize = group.iter().map(|&i| bdn.events[i].gs.len()).sum();
+        let tight = g_area > OBJ_BUDGET || g_ids > MAX_OBJ_IDS;
+        if tight {
+            n_tight_epochs += 1;
+        }
         let mut comp_no = 0u16;
         let chains = if fade {
             find_fade_chains(group, &bdn, &times, dir, bt709)
@@ -1193,23 +1278,36 @@ pub fn encode(
                 // 共用位图注册成一个普通 object，key 加前缀避免与单帧位图撞车
                 let mut key = b"FADE".to_vec();
                 key.extend_from_slice(&ch.rle);
-                let found = slots.iter().find(|s| s.key == key).map(|s| (s.id, s.ver));
-                let (id, ver) = match found {
-                    Some(p) => p,
-                    None => {
-                        let id = slots.len() as u16;
-                        slots.push(Slot { id, ver: 0, key });
-                        (id, 0)
+                let (id, objs) = match slot_for(
+                    &mut slots,
+                    key,
+                    ch.w as u64 * ch.h as u64,
+                    k,
+                    &[],
+                ) {
+                    SlotUse::Reuse(id) => (id, Vec::new()),
+                    SlotUse::Define(id, ver, recycled) => {
+                        if recycled {
+                            n_obj_versions += 1;
+                        }
+                        (id, vec![(id, ver, ch.w, ch.h, ch.rle.clone())])
                     }
                 };
                 // PU 的 composition objects 必须与链首逐字节相同（SUPer verifier 硬约束）
                 let refs = vec![(id, ch.x, ch.y, ch.forced)];
+                let state = if k == 0 {
+                    ST_EPOCH
+                } else if tight {
+                    ST_NORMAL
+                } else {
+                    ST_ACQ
+                };
                 dss.push(Ds {
                     pts: ticks(times[group[ch.start]].0, bdn.fps),
-                    state: if k == 0 { ST_EPOCH } else { ST_ACQ },
-                    win: Some(win),
+                    state,
+                    win: if state == ST_NORMAL { None } else { Some(win) },
                     pal: Some(ch.pals[0].clone()),
-                    objs: vec![(id, ver, ch.w, ch.h, ch.rle.clone())],
+                    objs,
                     refs: refs.clone(),
                     comp_no,
                     pal_upd: false,
@@ -1267,18 +1365,8 @@ pub fn encode(
             if let Some(sc) = splits.iter().find(|c| c.start == k) {
                 // 拆分会让唯一对象数与面积都增长，先按 group 预算核算，
                 // 不够就整链回退到普通单对象路径，绝不产出超 buffer 的流。
-                let group_area: u64 = group
-                    .iter()
-                    .map(|&i| {
-                        bdn.events[i]
-                            .gs
-                            .iter()
-                            .map(|g| g.w as u64 * g.h as u64)
-                            .sum::<u64>()
-                    })
-                    .sum();
                 let budget_ok = slots.len() + sc.unique_parts <= MAX_OBJ_IDS
-                    && group_area + sc.unique_area <= OBJ_BUDGET;
+                    && g_area + sc.unique_area <= OBJ_BUDGET;
                 if budget_ok {
                     let (aw, ah, bw, bh) = if sc.horizontal {
                         (sc.cut, sc.h, sc.w - sc.cut, sc.h)
@@ -1297,24 +1385,32 @@ pub fn encode(
                         ];
                         let mut objs = Vec::new();
                         let mut refs = Vec::new();
+                        let mut busy: Vec<u16> = Vec::new();
                         for (pw, ph, px, py, rle) in parts {
                             // key 含 PLTE/tRNS：只有调色板完全一致才可能复用，
                             // 保证被复用对象的索引仍能被本帧 PDS 正确解释。
                             let key = object_key(plte, trns, rle);
-                            let found = slots.iter().find(|s| s.key == key).map(|s| s.id);
-                            let id = match found {
-                                Some(p) => {
+                            let id = match slot_for(
+                                &mut slots,
+                                key,
+                                pw as u64 * ph as u64,
+                                k + f,
+                                &busy,
+                            ) {
+                                SlotUse::Reuse(id) => {
                                     n_split_reused += 1;
-                                    p
+                                    id
                                 }
-                                None => {
-                                    let id = slots.len() as u16;
-                                    slots.push(Slot { id, ver: 0, key });
-                                    objs.push((id, 0u8, pw, ph, rle.to_vec()));
+                                SlotUse::Define(id, ver, recycled) => {
+                                    if recycled {
+                                        n_obj_versions += 1;
+                                    }
+                                    objs.push((id, ver, pw, ph, rle.to_vec()));
                                     id
                                 }
                             };
                             refs.push((id, px, py, sc.forced));
+                            busy.push(id);
                         }
                         // 链内后续帧即便定义了新 ODS 也走 Normal Case：
                         // SUPer verifier 明确「Acquisition Point 之后不得访问此前的
@@ -1409,29 +1505,36 @@ pub fn encode(
 
             let mut objs = Vec::new();
             let mut refs = Vec::new();
+            let mut busy: Vec<u16> = Vec::new();
             for (b, _p, _t) in &bmps {
                 let key = object_key(&pal.0, &pal.1, &b.rle);
-                // 先取出 (id, ver)，不要跨 match 持有 slots 的不可变借用
-                let found = slots.iter().find(|s| s.key == key).map(|s| (s.id, s.ver));
-                let (id, ver, fresh) = match found {
-                    Some(pair) => (pair.0, pair.1, false),
-                    None => {
-                        let id = slots.len() as u16;
-                        let ver = 0u8;
-                        slots.push(Slot { id, ver, key });
-                        (id, ver, true)
+                let id = match slot_for(
+                    &mut slots,
+                    key,
+                    b.w as u64 * b.h as u64,
+                    k,
+                    &busy,
+                ) {
+                    SlotUse::Reuse(id) => {
+                        reused += 1;
+                        id
+                    }
+                    SlotUse::Define(id, ver, recycled) => {
+                        if recycled {
+                            n_obj_versions += 1;
+                        }
+                        objs.push((id, ver, b.w, b.h, b.rle.clone()));
+                        id
                     }
                 };
-                if fresh {
-                    objs.push((id, ver, b.w, b.h, b.rle.clone()));
-                } else {
-                    reused += 1;
-                }
                 refs.push((id, b.x, b.y, b.forced));
+                busy.push(id);
             }
             let state = if k == 0 {
                 ST_EPOCH
-            } else if objs.is_empty() {
+            } else if tight || objs.is_empty() {
+                // tight epoch 里一旦发 ODS 就是「同 id 新版本」或普通新对象，
+                // 必须走 Normal Case：ACQ 会清空对象缓冲，令仍在引用的 id 失效。
                 ST_NORMAL
             } else {
                 ST_ACQ
@@ -1618,6 +1721,10 @@ pub fn encode(
         "pcs": n_pcs, "wds": n_wds, "pds": n_pds, "ods": n_ods, "end": n_end,
         "events": bdn.events.len(),
         "objects_reused": reused,
+        // 预算吃紧时复用旧 object_id 并递增 object_version 的次数
+        "object_versions": n_obj_versions,
+        // 因声明面积/graphic 数超预算而禁用 Acquisition Point 的 epoch 数
+        "tight_epochs": n_tight_epochs,
         "palette_updates": n_pal_upd,
         "fade_chains": n_fade_chains,
         "fade_frames": n_fade_frames,
@@ -1949,5 +2056,63 @@ mod tests {
         assert!(!palette_has_opaque_ff(&[[255u8, 0, 128, 128, 0]]));
         // 0xFF 被当成可见色 → 必须拦下
         assert!(palette_has_opaque_ff(&[[255u8, 200, 100, 90, 255]]));
+    }
+
+    #[test]
+    fn slot_for_recycles_oldest_id_and_bumps_version() {
+        let mut slots: Vec<Slot> = Vec::new();
+        // 用 1px 位图把 60 个 id 占满，不碰面积预算
+        for i in 0..MAX_OBJ_IDS {
+            match slot_for(&mut slots, vec![i as u8], 1, i, &[]) {
+                SlotUse::Define(id, ver, false) => {
+                    assert_eq!(id as usize, i);
+                    assert_eq!(ver, 0);
+                }
+                _ => panic!("前 {} 个位图应分配新 id", MAX_OBJ_IDS),
+            }
+        }
+        assert_eq!(slots.len(), MAX_OBJ_IDS);
+        // 再引用 key 0，把它从「最久未用」里挪走（LRU 应改挑 id 1）
+        assert!(matches!(slot_for(&mut slots, vec![0], 1, 100, &[]), SlotUse::Reuse(0)));
+
+        // 第 61 个新位图：不能新增 id，只能回收 id 1 并递增 object_version
+        let (id, ver, recycled) = match slot_for(&mut slots, vec![250], 1, 101, &[0]) {
+            SlotUse::Define(id, ver, rec) => (id, ver, rec),
+            _ => panic!("预算吃紧时应版本复用"),
+        };
+        assert!(recycled);
+        assert_eq!(id, 1);
+        assert_eq!(ver, 1);
+        assert_eq!(slots.len(), MAX_OBJ_IDS, "唯一 id 数不得增长");
+        assert_eq!(slots.iter().map(|s| s.area).sum::<u64>(), MAX_OBJ_IDS as u64);
+
+        // 被覆盖的旧 key 若日后再出现，必须重新发 ODS 才能正确引用
+        assert!(matches!(
+            slot_for(&mut slots, vec![1], 1, 102, &[]),
+            SlotUse::Define(..)
+        ));
+    }
+
+    #[test]
+    fn slot_for_respects_area_budget_and_busy_ids() {
+        let big = OBJ_BUDGET / 4; // 4 张正好占满 3 MiB
+        let mut slots: Vec<Slot> = Vec::new();
+        for i in 0..4u8 {
+            assert!(matches!(
+                slot_for(&mut slots, vec![i], big, i as usize, &[]),
+                SlotUse::Define(..)
+            ));
+        }
+        assert_eq!(slots.iter().map(|s| s.area).sum::<u64>(), OBJ_BUDGET);
+        // 第 5 张触发回收；busy 里放最久未用的 id 0，应退而挑 id 1
+        let (id, ver, recycled) = match slot_for(&mut slots, vec![250], big, 10, &[0]) {
+            SlotUse::Define(id, ver, rec) => (id, ver, rec),
+            _ => panic!("面积超预算时应版本复用"),
+        };
+        assert!(recycled);
+        assert_eq!(id, 1, "busy 里的 id 不能被回收");
+        assert_eq!(ver, 1);
+        assert_eq!(slots.len(), 4);
+        assert_eq!(slots.iter().map(|s| s.area).sum::<u64>(), OBJ_BUDGET);
     }
 }

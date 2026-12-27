@@ -936,6 +936,159 @@ fn locate_exe(o: &RunOpts) -> Option<(PathBuf, String)> {
 }
 
 // ---------------------------------------------------------------------------
+// mod 组件兼容性预检
+//
+// 换 VSFilterMod.dll 时最容易踩两个坑，两者都会让 AviSynth 返回「错误提示 clip」，
+// avs2bdnxml 报 No events detected，引擎再按「没有 seg.xml」把几百段全判失败：
+//   1. 位数不匹配：32 位 avs2bdnxml.exe 加载 x64 插件（或反过来）；
+//   2. 插件接口不匹配：新版 VSFilterMod 只导出 AvisynthPluginInit3，
+//      而系统 AviSynth 2.5.8 的 LoadPlugin 只认 AvisynthPluginInit2。
+// 这里只读 PE 头与导出表，在起任何子进程之前给出明确原因。解析不了就放行，
+// 绝不因为预检本身把本来能用的环境判死。
+// ---------------------------------------------------------------------------
+
+fn pe_u16(b: &[u8], o: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
+}
+
+fn pe_u32(b: &[u8], o: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+}
+
+/// 返回 (machine, data_directory 偏移, section 表)。
+/// section 项 = (VirtualAddress, VirtualSize, PointerToRawData, SizeOfRawData)
+fn pe_layout(b: &[u8]) -> Option<(u16, usize, Vec<(u32, u32, u32, u32)>)> {
+    let pe = pe_u32(b, 0x3c)? as usize;
+    if b.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let machine = pe_u16(b, pe + 4)?;
+    let nsec = pe_u16(b, pe + 6)? as usize;
+    let szopt = pe_u16(b, pe + 20)? as usize;
+    let opt = pe + 24;
+    let magic = pe_u16(b, opt)?;
+    let dd = opt + if magic == 0x10b { 96 } else { 112 };
+    let so = opt.checked_add(szopt)?;
+    let mut secs = Vec::with_capacity(nsec.min(96));
+    for i in 0..nsec.min(96) {
+        let o = so.checked_add(i * 40)?;
+        secs.push((
+            pe_u32(b, o + 12)?, // VirtualAddress
+            pe_u32(b, o + 8)?,  // VirtualSize
+            pe_u32(b, o + 20)?, // PointerToRawData
+            pe_u32(b, o + 16)?, // SizeOfRawData
+        ));
+    }
+    Some((machine, dd, secs))
+}
+
+fn rva_to_off(secs: &[(u32, u32, u32, u32)], rva: u32) -> Option<usize> {
+    for &(va, vs, rp, rs) in secs {
+        if rva >= va && rva < va.saturating_add(vs.max(rs)) {
+            return Some(rp.saturating_add(rva - va) as usize);
+        }
+    }
+    None
+}
+
+fn pe_machine(b: &[u8]) -> Option<u16> {
+    Some(pe_layout(b)?.0)
+}
+
+fn pe_export_names(b: &[u8]) -> Vec<String> {
+    let (_, dd, secs) = match pe_layout(b) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    let erva = match pe_u32(b, dd) {
+        Some(v) if v != 0 => v,
+        _ => return Vec::new(),
+    };
+    let eo = match rva_to_off(&secs, erva) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    let nnam = pe_u32(b, eo + 24).unwrap_or(0).min(256);
+    let anames = match pe_u32(b, eo + 32) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    let ao = match rva_to_off(&secs, anames) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for i in 0..nnam as usize {
+        let nr = match pe_u32(b, ao + i * 4) {
+            Some(v) => v,
+            None => break,
+        };
+        let no = match rva_to_off(&secs, nr) {
+            Some(v) => v,
+            None => continue,
+        };
+        let end = b[no..].iter().position(|&c| c == 0).map(|k| no + k).unwrap_or(b.len());
+        out.push(String::from_utf8_lossy(&b[no..end]).into_owned());
+    }
+    out
+}
+
+fn check_mod_compat(exe: &Path, dll: &str) -> Result<(), String> {
+    if dll.is_empty() {
+        return Ok(()); // 缺 DLL 由 locate_exe / 环境自检负责提示
+    }
+    let eb = fs::read(exe).unwrap_or_default();
+    let db = fs::read(dll).unwrap_or_default();
+    let (em, dm) = match (pe_machine(&eb), pe_machine(&db)) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return Ok(()), // 解析不了不拦
+    };
+    let arch = |m: u16| match m {
+        0x8664 => "64 位（x64）",
+        0x014c => "32 位（x86）",
+        _ => "未知架构",
+    };
+    if em != dm {
+        return Err(format!(
+            "VSFilterMod.dll 是 {}，但 avs2bdnxml.exe 是 {}，位数不匹配，插件无法加载。\
+             请换成与 avs2bdnxml.exe 相同位数的 VSFilterMod.dll 放到 mod\\csri\\ 下，\
+             否则每一段都会渲染失败。",
+            arch(dm), arch(em)
+        ));
+    }
+    let names = pe_export_names(&db);
+    let has_init2 = names.iter().any(|n| n.contains("AvisynthPluginInit2"));
+    let has_init3 = names.iter().any(|n| n.contains("AvisynthPluginInit3"));
+    if has_init3 && !has_init2 {
+        // 与 exe 同目录的 AviSynth.dll 会被优先加载（DLL 搜索顺序），视作已具备 Init3。
+        let local_plus = exe
+            .parent()
+            .map(|p| p.join("AviSynth.dll").is_file())
+            .unwrap_or(false);
+        if !local_plus {
+            let sys = if em == 0x014c {
+                r"C:\Windows\SysWOW64\avisynth.dll"
+            } else {
+                r"C:\Windows\System32\avisynth.dll"
+            };
+            let sys_has_init3 = fs::read(sys)
+                .map(|b| pe_export_names(&b).iter().any(|n| n.contains("AvisynthPluginInit3")))
+                .unwrap_or(false);
+            if !sys_has_init3 {
+                return Err(format!(
+                    "VSFilterMod.dll 是新版插件（只导出 AvisynthPluginInit3），\
+                     但当前 AviSynth（{}）只支持旧的 AvisynthPluginInit2 接口，LoadPlugin 会失败。\
+                     请把 AviSynth+ 的 {} 版 AviSynth.dll 放到 mod\\ 目录（与 avs2bdnxml.exe 同级），\
+                     或改装 AviSynth+。",
+                    sys, if em == 0x014c { "x86" } else { "x64" }
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // analyze
 // ---------------------------------------------------------------------------
 
@@ -1329,6 +1482,8 @@ pub fn convert(opts: &Value, emit: Emit, cancel: Arc<AtomicBool>) -> Result<Valu
     }
 
     let (exe, dll) = locate_exe(&o).ok_or("找不到 avs2bdnxml.exe，请在「环境」里指定 mod 目录")?;
+    // 位数 / 插件接口不匹配时提前报错，别让几百段各自重试 3 次才告诉用户「全部失败」
+    check_mod_compat(&exe, &dll).map_err(|e| format!("mod 组件不兼容：{}", e))?;
 
     let base = ass_path
         .file_stem()
@@ -2038,5 +2193,79 @@ mod tests {
         assert!(s.contains("LoadPlugin(\"..\\\\VSFilterMod.dll\")"));
         assert!(s.contains("MaskSubMod(\"..\\\\seg.ass\", 1920, 1080, 23.976, 32485)"));
         assert!(s.contains("__src.Trim(2092, 2100)"));
+    }
+
+    // ---- mod 组件兼容性预检 ----
+    fn put_u16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
+    fn put_u32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+
+    /// 造一个最小 PE：单 section，RVA 0x1000 → 文件偏移 0x200，导出表在 0x200。
+    fn mini_pe(machine: u16, exports: &[&str]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x800];
+        put_u32(&mut b, 0x3c, 0x40);
+        b[0x40..0x44].copy_from_slice(b"PE\0\0");
+        put_u16(&mut b, 0x44, machine);   // Machine
+        put_u16(&mut b, 0x46, 1);         // NumberOfSections
+        put_u16(&mut b, 0x54, 0xe0);     // SizeOfOptionalHeader (PE32)
+        put_u16(&mut b, 0x58, 0x10b);    // PE32 magic
+        let dd = 0x58 + 96;
+        put_u32(&mut b, dd, 0x1000);      // 导出表 RVA
+        put_u32(&mut b, dd + 4, 0x100);
+        let so = 0x58 + 0xe0;
+        put_u32(&mut b, so + 8, 0x1000); // VirtualSize
+        put_u32(&mut b, so + 12, 0x1000);// VirtualAddress
+        put_u32(&mut b, so + 16, 0x1000);// SizeOfRawData
+        put_u32(&mut b, so + 20, 0x200); // PointerToRawData
+        put_u32(&mut b, 0x200 + 20, exports.len() as u32); // NumberOfFunctions
+        put_u32(&mut b, 0x200 + 24, exports.len() as u32); // NumberOfNames
+        put_u32(&mut b, 0x200 + 32, 0x1100);                // AddressOfNames → 0x300
+        let mut cur = 0usize;
+        for (i, n) in exports.iter().enumerate() {
+            put_u32(&mut b, 0x300 + i * 4, (0x1200 + cur) as u32);
+            let off = 0x400 + cur;
+            b[off..off + n.len()].copy_from_slice(n.as_bytes());
+            cur += n.len() + 1;
+        }
+        b
+    }
+
+    #[test]
+    fn pe_compat_parses_machine_and_exports() {
+        let b = mini_pe(0x8664, &["_AvisynthPluginInit3@8", "_AvisynthPluginInit2@4"]);
+        assert_eq!(pe_machine(&b), Some(0x8664));
+        let names = pe_export_names(&b);
+        assert!(names.iter().any(|n| n.contains("AvisynthPluginInit3")), "{names:?}");
+        assert!(names.iter().any(|n| n.contains("AvisynthPluginInit2")), "{names:?}");
+        assert_eq!(pe_machine(&[0u8; 64]), None);
+    }
+
+    #[test]
+    fn pe_compat_rejects_mismatched_arch() {
+        let tmp = std::env::temp_dir().join(format!("supfast_pecompat_{:016x}", rand_u64()));
+        fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("avs2bdnxml.exe");
+        let dll = tmp.join("VSFilterMod.dll");
+        fs::write(&exe, mini_pe(0x014c, &["_AvisynthPluginInit2@4"])).unwrap();
+        fs::write(&dll, mini_pe(0x8664, &["_AvisynthPluginInit3@8"])).unwrap();
+        let e = check_mod_compat(&exe, &dll.to_string_lossy()).unwrap_err();
+        assert!(e.contains("位数不匹配") && e.contains("64 位（x64）"), "{e}");
+        // 位数一致时放行
+        fs::write(&dll, mini_pe(0x014c, &["_AvisynthPluginInit2@4"])).unwrap();
+        assert!(check_mod_compat(&exe, &dll.to_string_lossy()).is_ok());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pe_compat_accepts_local_avisynth_plus_for_init3() {
+        let tmp = std::env::temp_dir().join(format!("supfast_pecompat2_{:016x}", rand_u64()));
+        fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("avs2bdnxml.exe");
+        let dll = tmp.join("VSFilterMod.dll");
+        fs::write(&exe, mini_pe(0x014c, &[])).unwrap();
+        fs::write(&dll, mini_pe(0x014c, &["_AvisynthPluginInit3@8"])).unwrap();
+        // 同目录放了 AviSynth+ 核心 → 不必依赖系统 AviSynth 2.5.8，应放行
+        fs::write(tmp.join("AviSynth.dll"), b"dummy").unwrap();
+        assert!(check_mod_compat(&exe, &dll.to_string_lossy()).is_ok());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

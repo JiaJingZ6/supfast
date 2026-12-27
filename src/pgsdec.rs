@@ -395,7 +395,10 @@ pub fn decode_ex(
     let mut palette: HashMap<(u8, u8), [u8; 4]> = HashMap::new();
     let mut windows: Vec<[u32; 5]> = Vec::new();
     let mut last_refs: Vec<CObj> = Vec::new();
-    let mut epoch_obj_pixels: u64 = 0;
+    // 对象缓冲按 object_id 索引：同一 id 的新 version 覆盖旧位图，占用不累加。
+    // 与 verify.rs 的 epoch_map / 真机模型一致，不能按「累计 ODS 像素」统计，
+    // 否则启用 object_version 复用后会把合规流误报成超 4 MiB。
+    let mut epoch_obj_area: HashMap<u16, u64> = HashMap::new();
     let mut over_obj = 0usize;
 
     let mut frames: Vec<FrameMeta> = Vec::new();
@@ -440,7 +443,7 @@ pub fn decode_ex(
                     palette.clear();
                     windows.clear();
                     last_refs.clear();
-                    epoch_obj_pixels = 0;
+                    epoch_obj_area.clear();
                 }
                 if c.pal_upd {
                     palette_updates += 1;
@@ -511,8 +514,8 @@ pub fn decode_ex(
                     if let Some(c) = cur.as_mut() {
                         c.obj_pixels += px;
                     }
-                    epoch_obj_pixels += px;
-                    if epoch_obj_pixels > OBJ_LIMIT {
+                    epoch_obj_area.insert(id, px);
+                    if epoch_obj_area.values().sum::<u64>() > OBJ_LIMIT {
                         over_obj += 1;
                     }
                 } else if let Some(f) = frags.get_mut(&id) {
@@ -960,6 +963,67 @@ mod tests {
         let d = decode(&p, None).unwrap();
         assert_eq!(d.frames[0].opaque, 2);
         assert_eq!(d.frames[0].clipped_pixels, 0);
+        let _ = fs::remove_file(&p);
+    }
+
+    /// 1 MiB 位图的 ODS 首片（RLE 极短，只声明尺寸即可测缓冲模型）
+    fn big_ods(id: u16, ver: u8) -> Vec<u8> {
+        let rle: [u8; 2] = [0, 0]; // 行结束
+        let declared = (rle.len() + 4) as u32;
+        let mut o = Vec::new();
+        o.extend_from_slice(&id.to_be_bytes());
+        o.push(ver);
+        o.push(0xC0);
+        o.push((declared >> 16) as u8);
+        o.push((declared >> 8) as u8);
+        o.push(declared as u8);
+        o.extend_from_slice(&1024u16.to_be_bytes());
+        o.extend_from_slice(&1024u16.to_be_bytes());
+        o.extend_from_slice(&rle);
+        o
+    }
+
+    /// Normal Case 显示集：nobj=0 但带一份 ODS，只改对象缓冲不改画面
+    fn append_ods_ds(d: &mut Vec<u8>, pts: u32, comp_no: u16, id: u16, ver: u8) {
+        let mut p = Vec::new();
+        p.extend_from_slice(&4u16.to_be_bytes());
+        p.extend_from_slice(&4u16.to_be_bytes());
+        p.push(0x10);
+        p.extend_from_slice(&comp_no.to_be_bytes());
+        p.push(0x00); // Normal Case
+        p.push(0); // pal_upd
+        p.push(0); // palette_id
+        p.push(0); // nobj
+        seg(d, PCS, pts, pts - 45000, &p);
+        seg(d, ODS, pts, pts - 45000, &big_ods(id, ver));
+        seg(d, END, pts, pts - 45000, &[]);
+    }
+
+    #[test]
+    fn object_buffer_replaces_same_id_not_accumulates() {
+        // 同一个 id 用递增 version 覆盖 5 次：累计 5 MiB，但缓冲占用恒为 1 MiB
+        let mut raw = mini_sup();
+        for i in 0..5u32 {
+            append_ods_ds(&mut raw, 180000 + i * 90000, (i + 1) as u16, 1, i as u8 + 1);
+        }
+        let p = tmp("supfast_pgsdec_objver.sup", &raw);
+        let d = decode(&p, None).unwrap();
+        assert_eq!(d.over_obj, 0, "同 id 新版本不得累加对象缓冲");
+        assert!(d.decode_feasible());
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn object_buffer_still_flags_distinct_ids_over_4mib() {
+        // 5 个不同 id 各 1 MiB = 5 MiB，必须仍判超 4 MiB
+        let mut raw = mini_sup();
+        for i in 0..5u32 {
+            append_ods_ds(&mut raw, 180000 + i * 90000, (i + 1) as u16, i as u16 + 1, 0);
+        }
+        let p = tmp("supfast_pgsdec_objover.sup", &raw);
+        let d = decode(&p, None).unwrap();
+        assert!(d.over_obj > 0, "不同 id 累加应判超缓冲");
+        assert!(!d.decode_feasible());
         let _ = fs::remove_file(&p);
     }
 }
